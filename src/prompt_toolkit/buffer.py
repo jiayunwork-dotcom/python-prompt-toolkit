@@ -266,6 +266,20 @@ class Buffer:
         # False when empty.
         self.history = InMemoryHistory() if history is None else history
 
+        # Monotonic counter bumped whenever a history entry is forgotten.
+        # In-flight background loads and suggestions capture the value at
+        # start and discard results if it changed.
+        self._history_generation = 0
+
+        # Texts forgotten during the current reset/round. The history load
+        # loop uses this to drop late items coming from a snapshot that
+        # predates the deletion. Cleared on `reset()`.
+        self._forgotten_history_texts: set[str] = set()
+
+        # Reconcile the working lines whenever the history backend forgets
+        # records (works for both `FileHistory` and `ThreadedHistory`).
+        self.history.add_forget_listener(self._on_history_forgotten)
+
         self.__cursor_position = 0
 
         # Events
@@ -364,7 +378,22 @@ class Buffer:
         #: Enter should process the current command and append to the real
         #: history.
         self._working_lines: deque[str] = deque([document.text])
+
+        #: Parallel to `_working_lines`. For a slot that was populated from a
+        #: history record, this stores that record's original text (so an
+        #: edited recalled line can still be recognized as the record it came
+        #: from). The single independent draft slot has `None`.
+        self._working_line_origins: deque[str | None] = deque([None])
+
         self.__working_index = 0
+
+        #: Cursor position of the independent draft the last time it was the
+        #: active line. Used to restore the draft when the currently recalled
+        #: record is forgotten.
+        self._draft_cursor_position = document.cursor_position
+
+        # A new input round starts with a fresh draft and a fresh load.
+        self._forgotten_history_texts.clear()
 
     def load_history_if_not_yet_loaded(self) -> None:
         """
@@ -388,13 +417,9 @@ class Buffer:
             this solves it.
         """
         if self._load_history_task is None:
-
-            async def load_history() -> None:
-                async for item in self.history.load():
-                    self._working_lines.appendleft(item)
-                    self.__working_index += 1
-
-            self._load_history_task = get_app().create_background_task(load_history())
+            self._load_history_task = get_app().create_background_task(
+                self._load_history()
+            )
 
             def load_history_done(f: asyncio.Future[None]) -> None:
                 """
@@ -418,6 +443,104 @@ class Buffer:
                     logger.exception("Loading history failed")
 
             self._load_history_task.add_done_callback(load_history_done)
+
+    async def _load_history(self) -> None:
+        """
+        Consume `History.load()` and append the entries to `_working_lines`.
+
+        This is the coroutine run by `load_history_if_not_yet_loaded`, but it
+        can also be driven directly (for tests and deterministic loading).
+        Entries from a load snapshot that was started before a
+        `History.forget_string` call are filtered here: a background load that
+        arrives late must not bring deleted records back.
+        """
+        async for item in self.history.load():
+            if item in self._forgotten_history_texts:
+                continue
+            self._append_loaded_history_item(item)
+
+    def _append_loaded_history_item(self, item: str) -> None:
+        """
+        Prepend one loaded history entry to the working lines, keeping the
+        origin metadata and the working index in sync.
+        """
+        self._working_lines.appendleft(item)
+        self._working_line_origins.appendleft(item)
+        self.__working_index += 1
+
+    def _on_history_forgotten(self, text: str, removed_count: int) -> None:
+        """
+        Reconcile this buffer after `history.forget_string(text)` removed
+        records.
+
+        - All working-line slots backed by a record exactly equal to `text`
+          are removed (including slots whose recalled line was edited; the
+          origin metadata remembers the original record).
+        - If the line currently shown came from a deleted record, return to
+          this round's independent draft and restore its text and cursor.
+        - A currently shown surviving item keeps its (possibly edited) text
+          and cursor; indices are remapped so subsequent navigation walks the
+          remaining history in order.
+        - The independent draft slot is never removed, even when its text is
+          identical to the forgotten one.
+        """
+        self._history_generation += 1
+        self._forgotten_history_texts.add(text)
+
+        lines = self._working_lines
+        origins = self._working_line_origins
+
+        # Find the unique independent draft slot (no history origin).
+        draft_index: int | None = None
+        for i, origin in enumerate(origins):
+            if origin is None:
+                draft_index = i
+                break
+        assert draft_index is not None
+
+        current_index = self.__working_index
+        current_origin = (
+            origins[current_index] if 0 <= current_index < len(origins) else None
+        )
+        current_cursor = self.__cursor_position
+        draft_cursor = self._draft_cursor_position
+
+        # Rebuild both parallel sequences without the deleted record slots.
+        new_lines: deque[str] = deque()
+        new_origins: deque[str | None] = deque()
+        index_map: dict[int, int] = {}
+        for old_index, (line, origin) in enumerate(zip(lines, origins)):
+            if origin is not None and origin == text:
+                continue
+            index_map[old_index] = len(new_lines)
+            new_lines.append(line)
+            new_origins.append(origin)
+
+        self._working_lines = new_lines
+        self._working_line_origins = new_origins
+
+        current_slot_was_deleted = current_origin is not None and current_origin == text
+
+        if current_slot_was_deleted:
+            # The visible line originated from a deleted record (possibly
+            # edited since recall). Go back to the independent draft and
+            # restore its original text/cursor. Assign the index directly to
+            # avoid the working-index setter resetting the cursor first.
+            self.__working_index = index_map[draft_index]
+            self._text_changed()
+            self.cursor_position = draft_cursor
+        else:
+            # The current item survives; keep its text and cursor and only
+            # remap the index after removals.
+            new_current_index = index_map.get(current_index, current_index)
+            if new_current_index != current_index:
+                self.__working_index = new_current_index
+            # Clear suggestions/completions/validation derived from the old
+            # history and notify listeners/UI. The cursor is unchanged because
+            # the current text object is preserved.
+            self._text_changed()
+            if self.__cursor_position != current_cursor:
+                self.cursor_position = current_cursor
 
     # <getters/setters>
 
@@ -545,6 +668,16 @@ class Buffer:
         # Unset preferred_column. (Will be set after the cursor movement, if
         # required.)
         self.preferred_column = None
+
+        # Remember the cursor position of the independent draft while it is
+        # the active line. This allows restoring text and cursor when the
+        # currently recalled history record is later forgotten.
+        try:
+            current_origin = self._working_line_origins[self.working_index]
+        except IndexError:
+            current_origin = None
+        if current_origin is None:
+            self._draft_cursor_position = self.__cursor_position
 
         # Note that the cursor position can change if we have a selection the
         # new position of the cursor determines the end of the selection.
@@ -1848,7 +1981,18 @@ class Buffer:
             if self.suggestion or not self.auto_suggest:
                 return
 
+            # Capture the history generation so that a suggestion computed
+            # before a `forget_string` call can be discarded if it arrives
+            # after the deletion.
+            history_generation = self._history_generation
+
             suggestion = await self.auto_suggest.get_suggestion_async(self, document)
+
+            # A history deletion happened while the suggestion was being
+            # generated (possibly in a background thread). Don't let the
+            # stale result bring a deleted record back.
+            if self._history_generation != history_generation:
+                return
 
             # Set suggestion only if the text was not yet changed.
             if self.document == document:

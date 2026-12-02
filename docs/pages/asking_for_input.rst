@@ -594,6 +594,75 @@ passed either to a :class:`~prompt_toolkit.shortcuts.PromptSession` or to the
        session.prompt()
 
 
+Forgetting history entries
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Sometimes a command is only entered after it already contains sensitive
+parameters (tokens, passwords, ...). ``FileHistory`` has an opt-in
+``forget_enabled`` mode that adds :meth:`~prompt_toolkit.history.FileHistory.forget_string`.
+It removes **every** saved record exactly equal to the given text (duplicates
+and multiline commands included), keeps the remaining records in their
+original order and rewrites the history file atomically, so the deletion
+survives restarting the application::
+
+   from prompt_toolkit.history import FileHistory
+
+   history = FileHistory("~/.myhistory", forget_enabled=True)
+
+   # Remove all records equal to this exact command. Returns the number of
+   # records that were deleted (0 when nothing matched).
+   removed = history.forget_string("curl https://example.com --token=secret")
+
+The argument must be a ``str`` (otherwise ``TypeError``). Calling
+``forget_string`` on a ``FileHistory`` created without
+``forget_enabled=True`` (the default) raises ``ValueError``; the default
+append-only behavior is unchanged.
+
+After a successful deletion, an already open :class:`~prompt_toolkit.buffer.Buffer`
+that uses this history (directly or wrapped in
+:class:`~prompt_toolkit.history.ThreadedHistory`) immediately stops showing
+the deleted records while navigating, searching, generating or accepting
+history suggestions and submitting input. A recalled line that was edited
+still remembers the record it came from; if that record was deleted, the
+buffer returns to the independent draft that was being edited before
+browsing history (restoring its text and cursor). The draft itself is always
+kept, even when it is identical to a deleted record. Entering the same text
+again afterwards stores it as a new record.
+
+A typical integration binds a key to forget the command currently recalled
+from history::
+
+   from prompt_toolkit import PromptSession
+   from prompt_toolkit.history import FileHistory
+   from prompt_toolkit.key_binding import KeyBindings
+   from prompt_toolkit.keys import Keys
+
+   history = FileHistory("~/.myhistory", forget_enabled=True)
+   key_bindings = KeyBindings()
+
+   @key_bindings.add(Keys.F5)
+   def _forget_current_command(event):
+       buffer = event.current_buffer
+       # When the user recalled an unedited history entry, `buffer.text` is
+       # exactly the saved record.
+       history.forget_string(buffer.text)
+
+   session = PromptSession(
+       history=history,
+       key_bindings=key_bindings,
+   )
+
+   while True:
+       session.prompt()
+
+When several processes use the same history file with this mode enabled,
+their ``append_string`` and ``forget_string`` calls are coordinated with a
+lock and the file rewrite is atomic (temporary file plus rename). Interleaved
+calls are therefore always explainable by some serial order. If a rewrite
+fails before the commit, an ``OSError`` is raised and the previous history
+file remains readable.
+
+
 Auto suggestion
 ---------------
 
