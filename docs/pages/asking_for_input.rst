@@ -1042,6 +1042,73 @@ asterisks (``*`` characters).
     prompt("Enter password: ", is_password=True)
 
 
+Reviewing multiline pastes
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Pasting a large chunk of text into an operations prompt can be risky, because
+the text is submitted as soon as the final newline is pasted. Set
+``review_multiline_paste=True`` to review a bracketed paste before it can be
+submitted. The feature is off by default.
+
+.. code:: python
+
+    from prompt_toolkit import PromptSession
+
+    session = PromptSession(review_multiline_paste=True)
+    text = session.prompt("> ")
+
+Newlines are folded as usual in a single line buffer, so a single line paste
+behaves exactly like before. A bracketed paste that still contains a newline
+after folding is instead inserted into the draft but marked as *pending
+review*. Its characters are highlighted with the ``paste-review.pending``
+style class and the draft cannot be submitted until every pending paste has
+been reviewed.
+
+Each buffer assigns the pending pastes increasing integer ids, starting at 1.
+The ids and the character ranges that still belong to each paste are available
+through ``Buffer.pending_pastes()``:
+
+.. code:: python
+
+    session.default_buffer.pending_pastes()
+    # {1: [(0, 12), (15, 30)]}
+
+A review decision is made with ``Buffer.review_paste(paste_id, accept=...)``.
+Accepting clears the pending state but keeps the text. Rejecting removes the
+remaining characters of that paste while keeping typed text that was
+interleaved with it, and shifts the cursor accordingly. Decisions cannot be
+undone; rejected characters never come back through undo/redo, while
+undecided pastes stay pending even if their characters were temporarily
+deleted by editing. A buffer reset starts a new review round and invalidates
+all old ids.
+
+Custom key bindings can be used to accept or reject:
+
+.. code:: python
+
+    from prompt_toolkit.key_binding import KeyBindings
+
+    bindings = KeyBindings()
+
+    @bindings.add("f2")
+    def _accept_all_pastes(event):
+        buffer = event.app.current_buffer
+        for paste_id in buffer.pending_pastes():
+            buffer.review_paste(paste_id, accept=True)
+
+    @bindings.add("f3")
+    def _reject_all_pastes(event):
+        buffer = event.app.current_buffer
+        for paste_id in buffer.pending_pastes():
+            buffer.review_paste(paste_id, accept=False)
+
+    session = PromptSession(
+        review_multiline_paste=True,
+        multiline=True,
+        key_bindings=bindings,
+    )
+
+
 Cursor shapes
 -------------
 

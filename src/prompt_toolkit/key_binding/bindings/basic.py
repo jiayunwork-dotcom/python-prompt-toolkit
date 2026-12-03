@@ -236,15 +236,10 @@ def load_basic_bindings() -> KeyBindings:
         """
         Pasting from clipboard.
         """
-        data = event.data
-
-        # Be sure to use \n as line ending.
-        # Some terminals (Like iTerm2) seem to paste \r\n line endings in a
-        # bracketed paste. See: https://github.com/ipython/ipython/issues/9737
-        data = data.replace("\r\n", "\n")
-        data = data.replace("\r", "\n")
-
-        event.current_buffer.insert_text(data)
+        # `handle_bracketed_paste` normalizes line endings, folds newlines in
+        # single line buffers and, when `review_multiline_paste` is enabled on
+        # the buffer, marks a still-multiline paste for review.
+        event.current_buffer.handle_bracketed_paste(event.data)
 
     @handle(Keys.Any, filter=in_quoted_insert, eager=True)
     def _insert_text(event: E) -> None:

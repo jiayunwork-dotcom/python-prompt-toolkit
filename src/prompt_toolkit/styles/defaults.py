@@ -92,6 +92,8 @@ PROMPT_TOOLKIT_STYLE = [
     # ('scrollbar.end',                            'underline #000000'),
     # Auto suggestion text.
     ("auto-suggestion", "#666666"),
+    # Bracketed pastes that are still pending review.
+    ("paste-review.pending", "bg:ansibrightcyan ansiblack"),
     # Trailing whitespace and tabs.
     ("trailing-whitespace", "#999999"),
     ("tab", "#999999"),

@@ -39,6 +39,7 @@ __all__ = [
     "HighlightIncrementalSearchProcessor",
     "HighlightSelectionProcessor",
     "PasswordProcessor",
+    "PasteReviewProcessor",
     "HighlightMatchingBracketProcessor",
     "DisplayMultipleCursors",
     "BeforeInput",
@@ -325,6 +326,49 @@ class PasswordProcessor(Processor):
                 for style, text, *handler in ti.fragments
             ],
         )
+
+        return Transformation(fragments)
+
+
+class PasteReviewProcessor(Processor):
+    """
+    Highlight the characters of bracketed pastes that are still pending
+    review with the `paste-review.pending` style class.
+
+    The buffer keeps a mark per character identifying the paste it came from
+    (``0`` for ordinary typed text). This processor reads those marks, so it
+    works regardless of the lexer fragments it receives. Place it after a
+    :class:`PasswordProcessor` to keep password masking intact.
+    """
+
+    _classname = "paste-review.pending"
+
+    def apply_transformation(self, ti: TransformationInput) -> Transformation:
+        buffer = ti.buffer_control.buffer
+        document = ti.document
+        lineno = ti.lineno
+
+        pending = buffer.pending_pastes()
+        if not pending:
+            return Transformation(ti.fragments)
+
+        # Absolute index of the first character of this line in the document.
+        line_start = document.translate_row_col_to_index(lineno, 0)
+
+        fragments = explode_text_fragments(ti.fragments)
+        pending_fragment = f" class:{self._classname} "
+
+        for column, fragment in enumerate(fragments):
+            index = line_start + column
+            if index >= len(buffer._paste_marks):
+                break
+            mark = buffer._paste_marks[index]
+            if mark and mark in pending:
+                fragments[column] = (
+                    fragment[0] + pending_fragment,
+                    fragment[1],
+                    *fragment[2:],
+                )
 
         return Transformation(fragments)
 

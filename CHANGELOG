@@ -1,6 +1,18 @@
 CHANGELOG
 =========
 
+Unreleased
+----------
+
+New features:
+- Add optional `review_multiline_paste` flag to `PromptSession` and `Buffer`.
+  When enabled, a bracketed paste that contains a newline (after the usual
+  newline folding) is marked as pending review: its characters are highlighted
+  with the `paste-review.pending` style and the draft cannot be submitted until
+  every pending paste is accepted or rejected through the new
+  `Buffer.pending_pastes()` / `Buffer.review_paste(paste_id, accept=...)`
+  APIs. Disabled by default.
+
 3.0.52: 2025-08-27
 ------------------
 

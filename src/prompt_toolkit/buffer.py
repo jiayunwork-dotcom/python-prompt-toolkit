@@ -210,6 +210,13 @@ class Buffer:
     :param multiline: :class:`~prompt_toolkit.filters.Filter` or `bool`. When
         not set, pressing `Enter` will call the `accept_handler`.  Otherwise,
         pressing `Esc-Enter` is required.
+    :param review_multiline_paste: :class:`~prompt_toolkit.filters.Filter` or
+        `bool`. When True, a bracketed paste that contains a newline (after
+        the usual newline folding) is marked as "pending review". The pasted
+        characters stay in the draft, highlighted with the
+        `paste-review.pending` style, and the draft can not be submitted until
+        every pending paste has been accepted or rejected through
+        :meth:`review_paste`. Defaults to False.
     """
 
     def __init__(
@@ -228,6 +235,7 @@ class Buffer:
         accept_handler: BufferAcceptHandler | None = None,
         read_only: FilterOrBool = False,
         multiline: FilterOrBool = True,
+        review_multiline_paste: FilterOrBool = False,
         max_number_of_completions: int = 10000,
         on_text_changed: BufferEventHandler | None = None,
         on_text_insert: BufferEventHandler | None = None,
@@ -241,6 +249,7 @@ class Buffer:
         validate_while_typing = to_filter(validate_while_typing)
         read_only = to_filter(read_only)
         multiline = to_filter(multiline)
+        review_multiline_paste = to_filter(review_multiline_paste)
 
         self.completer = completer or DummyCompleter()
         self.auto_suggest = auto_suggest
@@ -256,6 +265,7 @@ class Buffer:
         self.enable_history_search = enable_history_search
         self.read_only = read_only
         self.multiline = multiline
+        self.review_multiline_paste = review_multiline_paste
         self.max_number_of_completions = max_number_of_completions
 
         # Text width. (For wrapping, used by the Vi 'gq' operator.)
@@ -361,9 +371,27 @@ class Buffer:
         # browse through it.)
         self.history_search_text: str | None = None
 
-        # Undo/redo stacks (stack of `(text, cursor_position)`).
-        self._undo_stack: list[tuple[str, int]] = []
-        self._redo_stack: list[tuple[str, int]] = []
+        # Undo/redo stacks (stack of `(text, cursor_position, paste_marks)`).
+        self._undo_stack: list[tuple[str, int, list[int]]] = []
+        self._redo_stack: list[tuple[str, int, list[int]]] = []
+
+        # Multiline paste review state.
+        # `_paste_marks` is a list parallel to the current draft text: for
+        # every character position it stores either 0 (typed text or an
+        # accepted paste) or the id of the paste it belongs to.
+        self._paste_marks: list[int] = [0] * len(document.text)
+        # Review decision of every paste id handed out by this buffer:
+        # True for accepted, False for rejected. Undecided pastes are absent.
+        self._paste_decisions: dict[int, bool] = {}
+        # The full original text of every review-tracked paste, keyed by
+        # paste id. This survives edits that delete part of the paste, so a
+        # later rejection can keep every paste character from returning
+        # through undo/redo.
+        self._paste_texts: dict[int, str] = {}
+        # Monotonic counter. Paste ids start at 1 and are never reused within
+        # a buffer (a `reset()` starts a new review round, in which the old
+        # ids become unknown).
+        self._next_paste_id = 1
 
         # Cancel history loader. If history loading was still ongoing.
         # Cancel the `_load_history_task`, so that next repaint of the
@@ -590,9 +618,15 @@ class Buffer:
         if self.read_only():
             raise EditReadOnlyBuffer()
 
+        # Block unrelated text modifications while a paste is under review.
+        self._ensure_no_pending_paste_chars()
+
         changed = self._set_text(value)
 
         if changed:
+            # We cannot map the old marks onto the replacement text; drop
+            # every mark (all pending pastes were rejected above anyway).
+            self._paste_marks = [0] * len(value)
             self._text_changed()
 
             # Reset history search text.
@@ -630,11 +664,18 @@ class Buffer:
     @working_index.setter
     def working_index(self, value: int) -> None:
         if self.__working_index != value:
+            # Navigating to another working line replaces the whole draft;
+            # pending paste characters would be left behind, so disallow it
+            # until the review round has been concluded.
+            self._ensure_no_pending_paste_chars()
+
             self.__working_index = value
             # Make sure to reset the cursor position, otherwise we end up in
             # situations where the cursor position is out of the bounds of the
             # text.
             self.cursor_position = 0
+            # A recalled working line never contains paste marks.
+            self._paste_marks = [0] * len(self.text)
             self._text_changed()
 
     def _text_changed(self) -> None:
@@ -705,7 +746,12 @@ class Buffer:
         """
         self.set_document(value)
 
-    def set_document(self, value: Document, bypass_readonly: bool = False) -> None:
+    def set_document(
+        self,
+        value: Document,
+        bypass_readonly: bool = False,
+        paste_marks: list[int] | None = None,
+    ) -> None:
         """
         Set :class:`~prompt_toolkit.document.Document` instance. Like the
         ``document`` property, but accept an ``bypass_readonly`` argument.
@@ -713,6 +759,10 @@ class Buffer:
         :param bypass_readonly: When True, don't raise an
                                 :class:`.EditReadOnlyBuffer` exception, even
                                 when the buffer is read-only.
+        :param paste_marks: Optional list of paste marks, parallel to the new
+                            text, to install atomically with the document.
+                            Used internally by the editing operations that
+                            keep track of paste characters.
 
         .. warning::
 
@@ -727,9 +777,22 @@ class Buffer:
         if not bypass_readonly and self.read_only():
             raise EditReadOnlyBuffer()
 
+        # Block unrelated text modifications while a paste is under review.
+        # (The internal editing operations pass `paste_marks`, after having
+        # updated the marks themselves.)
+        if paste_marks is None:
+            self._ensure_no_pending_paste_chars()
+
         # Set text and cursor position first.
         text_changed = self._set_text(value.text)
         cursor_position_changed = self._set_cursor_position(value.cursor_position)
+
+        if paste_marks is not None:
+            self._paste_marks = paste_marks
+        elif text_changed:
+            # Whole-document replacement without mark information: drop the
+            # old marks (any pending paste would have raised above).
+            self._paste_marks = [0] * len(value.text)
 
         # Now handle change events. (We do this when text/cursor position is
         # both set and consistent.)
@@ -749,6 +812,166 @@ class Buffer:
 
     # End of <getters/setters>
 
+    # <paste review>
+
+    def _has_pending_paste_chars(self) -> bool:
+        """
+        True when the current draft still contains characters that belong to
+        a paste which hasn't been reviewed yet.
+        """
+        if not self.review_multiline_paste():
+            return False
+        decisions = self._paste_decisions
+        return any(mark and mark not in decisions for mark in self._paste_marks)
+
+    def _ensure_no_pending_paste_chars(self) -> None:
+        """
+        Guard used by the text modifying entry points that are not part of
+        the paste review workflow. The draft has to be reviewed first.
+        """
+        if self._has_pending_paste_chars():
+            raise ValueError(
+                "Buffer can not be modified while it contains pending paste "
+                "review characters. Review them first with "
+                "`Buffer.review_paste(paste_id, accept=...)`."
+            )
+
+    def pending_pastes(self) -> dict[int, list[tuple[int, int]]]:
+        """
+        Return the pending paste ids together with the character ranges of
+        their characters that are still in the draft.
+
+        The result is a dictionary mapping each pending paste id to a list of
+        ``(start, end)`` tuples. Positions are zero based, half open
+        (``[start, end)``) and the ranges are sorted by start position. A
+        paste of which no characters remain is not included. Pastes that were
+        already accepted or rejected are not included either.
+        """
+        result: dict[int, list[tuple[int, int]]] = {}
+        decisions = self._paste_decisions
+        current_id = 0
+        start = 0
+
+        for index, mark in enumerate(self._paste_marks):
+            if mark != current_id:
+                if current_id and current_id not in decisions:
+                    result.setdefault(current_id, []).append((start, index))
+                current_id = mark
+                start = index
+
+        if current_id and current_id not in decisions:
+            result.setdefault(current_id, []).append((start, len(self._paste_marks)))
+
+        # Ranges were observed in position order, so they are already sorted.
+        return result
+
+    def review_paste(self, paste_id: int, *, accept: bool) -> None:
+        """
+        Make a review decision for a pending bracketed paste.
+
+        :param paste_id: Paste id, as returned by :meth:`pending_pastes` (an
+            integer). Ids are assigned per buffer, starting at 1, and never
+            reused within a review round.
+        :param accept: ``True`` accepts the paste: its remaining characters
+            stay in the draft and can be submitted. ``False`` rejects it: the
+            remaining characters of this paste are removed from the draft,
+            while typed text that was interleaved with the paste is kept.
+
+        Review decisions can not be undone. Raises :class:`ValueError` when
+        paste review is disabled, when the arguments have the wrong type, or
+        when the paste id is unknown or was already decided. In those cases
+        the draft is left untouched.
+        """
+        if not self.review_multiline_paste():
+            raise ValueError("Paste review is disabled for this Buffer.")
+        # `bool` is a subclass of `int`; reject it explicitly for the id.
+        if not isinstance(paste_id, int) or isinstance(paste_id, bool):
+            raise ValueError("`paste_id` must be an integer.")
+        if not isinstance(accept, bool):
+            raise ValueError("`accept` must be a boolean.")
+        if paste_id in self._paste_decisions:
+            raise ValueError(
+                f"Paste {paste_id!r} has already been accepted or rejected."
+            )
+        if paste_id < 1 or paste_id >= self._next_paste_id:
+            raise ValueError(f"Unknown paste id: {paste_id!r}.")
+
+        # Record the decision first. This makes the decision durable even if
+        # an undo/redo later restores a snapshot that still contains the
+        # paste's characters.
+        self._paste_decisions[paste_id] = accept
+
+        if accept:
+            # The characters stay where they are; their marks are cleared in
+            # place so that they are treated as ordinary, submittable text.
+            self._paste_marks = [
+                0 if mark == paste_id else mark for mark in self._paste_marks
+            ]
+            return
+
+        # Reject: remove every remaining character of this paste. Typed text
+        # (mark 0) and characters of other pastes are preserved.
+        new_chars: list[str] = []
+        new_marks: list[int] = []
+        removed_before_cursor = 0
+        text = self.text
+        for index, (char, mark) in enumerate(zip(text, self._paste_marks)):
+            if mark == paste_id:
+                if index < self.cursor_position:
+                    removed_before_cursor += 1
+            else:
+                new_chars.append(char)
+                new_marks.append(mark)
+
+        new_text = "".join(new_chars)
+        new_cursor_position = self.cursor_position - removed_before_cursor
+
+        # Apply atomically, without pushing another undo entry: the rejection
+        # decision itself is not undoable.
+        text_changed = self._set_text(new_text)
+        cursor_changed = self._set_cursor_position(new_cursor_position)
+        self._paste_marks = new_marks
+
+        if text_changed:
+            self._text_changed()
+            self.history_search_text = None
+        if cursor_changed:
+            self._cursor_position_changed()
+
+    def handle_bracketed_paste(self, data: str) -> None:
+        """
+        Insert the text of a bracketed paste event.
+
+        Newlines are folded in the usual way (replaced with spaces in a
+        single line buffer). When paste review is enabled, the paste is
+        registered for review if any newline remains after folding. Otherwise
+        it behaves exactly like a regular text insertion.
+        """
+        # Be sure to use \n as line ending.
+        # Some terminals (Like iTerm2) seem to paste \r\n line endings in a
+        # bracketed paste. See: https://github.com/ipython/ipython/issues/9737
+        data = data.replace("\r\n", "\n").replace("\r", "\n")
+
+        if not self.multiline():
+            # Single line buffer: fold newlines into spaces, as usual.
+            data = data.replace("\n", " ")
+
+        # Only a paste that still contains a newline after folding is marked
+        # for review. Single line pastes (and folded ones) are inserted as
+        # ordinary text.
+        if self.review_multiline_paste() and "\n" in data:
+            paste_id = self._next_paste_id
+            self._next_paste_id += 1
+            # Keep the full paste text so a later rejection can keep every
+            # paste character from returning through undo/redo, even when
+            # part of it was deleted by ordinary editing first.
+            self._paste_texts[paste_id] = data
+            self.insert_text(data, paste_id=paste_id)
+        else:
+            self.insert_text(data)
+
+    # </paste review>
+
     def save_to_undo_stack(self, clear_redo_stack: bool = True) -> None:
         """
         Safe current state (input text and cursor position), so that we can
@@ -756,10 +979,11 @@ class Buffer:
         """
         # Safe if the text is different from the text at the top of the stack
         # is different. If the text is the same, just update the cursor position.
+        entry = (self.text, self.cursor_position, list(self._paste_marks))
         if self._undo_stack and self._undo_stack[-1][0] == self.text:
-            self._undo_stack[-1] = (self._undo_stack[-1][0], self.cursor_position)
+            self._undo_stack[-1] = entry
         else:
-            self._undo_stack.append((self.text, self.cursor_position))
+            self._undo_stack.append(entry)
 
         # Saving anything to the undo stack, clears the redo stack.
         if clear_redo_stack:
@@ -911,9 +1135,15 @@ class Buffer:
                 + self.text[self.cursor_position :]
             )
             new_cursor_position = self.cursor_position - len(deleted)
+            new_marks = (
+                self._paste_marks[: self.cursor_position - count]
+                + self._paste_marks[self.cursor_position :]
+            )
 
             # Set new Document atomically.
-            self.document = Document(new_text, new_cursor_position)
+            self.set_document(
+                Document(new_text, new_cursor_position), paste_marks=new_marks
+            )
 
         return deleted
 
@@ -923,9 +1153,16 @@ class Buffer:
         """
         if self.cursor_position < len(self.text):
             deleted = self.document.text_after_cursor[:count]
-            self.text = (
+            new_text = (
                 self.text[: self.cursor_position]
                 + self.text[self.cursor_position + len(deleted) :]
+            )
+            new_marks = (
+                self._paste_marks[: self.cursor_position]
+                + self._paste_marks[self.cursor_position + len(deleted) :]
+            )
+            self.set_document(
+                Document(new_text, self.cursor_position), paste_marks=new_marks
             )
             return deleted
         else:
@@ -952,6 +1189,7 @@ class Buffer:
         Join the selected lines.
         """
         assert self.selection_state
+        self._ensure_no_pending_paste_chars()
 
         # Get lines.
         from_, to = sorted(
@@ -988,6 +1226,9 @@ class Buffer:
         Go to this item in the history.
         """
         if index < len(self._working_lines):
+            # Explicit guard, even when the requested index is the current
+            # one (the working index setter only fires on actual changes).
+            self._ensure_no_pending_paste_chars()
             self.working_index = index
             self.cursor_position = len(self.text)
 
@@ -1151,6 +1392,7 @@ class Buffer:
 
         :param count: Amount of items to move forward.
         """
+        self._ensure_no_pending_paste_chars()
         self._set_history_search()
 
         # Go forward in history.
@@ -1173,6 +1415,7 @@ class Buffer:
         """
         Move backwards through history.
         """
+        self._ensure_no_pending_paste_chars()
         self._set_history_search()
 
         # Go back in history.
@@ -1342,12 +1585,16 @@ class Buffer:
         overwrite: bool = False,
         move_cursor: bool = True,
         fire_event: bool = True,
+        paste_id: int | None = None,
     ) -> None:
         """
         Insert characters at cursor position.
 
         :param fire_event: Fire `on_text_insert` event. This is mainly used to
             trigger autocompletion while typing.
+        :param paste_id: When given, mark the inserted characters with this
+            pending paste id. For internal use by the bracketed paste review
+            workflow; ordinary typing leaves it at `None`.
         """
         # Original text & cursor position.
         otext = self.text
@@ -1362,8 +1609,18 @@ class Buffer:
                 overwritten_text = overwritten_text[: overwritten_text.find("\n")]
 
             text = otext[:ocpos] + data + otext[ocpos + len(overwritten_text) :]
+            marks = (
+                self._paste_marks[:ocpos]
+                + [paste_id or 0] * len(data)
+                + self._paste_marks[ocpos + len(overwritten_text) :]
+            )
         else:
             text = otext[:ocpos] + data + otext[ocpos:]
+            marks = (
+                self._paste_marks[:ocpos]
+                + [paste_id or 0] * len(data)
+                + self._paste_marks[ocpos:]
+            )
 
         if move_cursor:
             cpos = self.cursor_position + len(data)
@@ -1374,7 +1631,7 @@ class Buffer:
         # (Set text and cursor position at the same time. Otherwise, setting
         # the text will fire a change event before the cursor position has been
         # set. It works better to have this atomic.)
-        self.document = Document(text, cpos)
+        self.set_document(Document(text, cpos), paste_marks=marks)
 
         # Fire 'on_text_insert' event.
         if fire_event:  # XXX: rename to `start_complete`.
@@ -1388,20 +1645,98 @@ class Buffer:
             if self.auto_suggest:
                 get_app().create_background_task(self._async_suggester())
 
+    def _filter_paste_snapshot(
+        self, text: str, cursor_position: int, marks: list[int]
+    ) -> tuple[str, int, list[int]]:
+        """
+        Apply the current paste review decisions to an undo/redo snapshot:
+
+        - Characters of a paste that has since been rejected are removed and
+          can never come back. Every character of the original paste text is
+          accounted for, including paste characters that ordinary editing had
+          already deleted before the rejection; ordinary (typed) characters in
+          the snapshot keep their relative position and thus survive the
+          filtering even when interleaved with the rejected paste.
+        - Characters of an accepted paste stay (their marks are cleared).
+        - Pastes without a decision remain pending review, even when editing
+          had previously deleted every character of that paste.
+
+        The cursor position is shifted by the number of removed characters
+        preceding it.
+        """
+        decisions = self._paste_decisions
+
+        # For every rejected paste, queue the *full* original paste text.
+        # While restoring a snapshot we consume one queued character for every
+        # snapshot character carrying that paste's mark (in snapshot order),
+        # so a paste that was partly deleted before being rejected is still
+        # removed entirely once an older snapshot restores those characters.
+        rejected_remaining: dict[int, list[str]] = {
+            paste_id: list(self._paste_texts.get(paste_id, ""))
+            for paste_id, accepted in decisions.items()
+            if not accepted
+        }
+
+        kept_chars: list[str] = []
+        kept_marks: list[int] = []
+        removed_before_cursor = 0
+
+        for index, (char, mark) in enumerate(zip(text, marks)):
+            if mark in rejected_remaining and rejected_remaining[mark]:
+                # Drop this character of the rejected paste.
+                rejected_remaining[mark].pop(0)
+                if index < cursor_position:
+                    removed_before_cursor += 1
+                continue
+
+            kept_chars.append(char)
+            if mark and mark not in decisions:
+                # Still undecided: the paste remains pending review.
+                kept_marks.append(mark)
+            else:
+                # Ordinary typed text or an already accepted paste.
+                kept_marks.append(0)
+
+        new_cursor_position = max(0, cursor_position - removed_before_cursor)
+        return "".join(kept_chars), new_cursor_position, kept_marks
+
+    def _restore_document_state(
+        self, text: str, cursor_position: int, marks: list[int]
+    ) -> None:
+        """
+        Restore a ``(text, cursor_position, paste_marks)`` snapshot taken by
+        :meth:`save_to_undo_stack`, while honouring paste review decisions
+        that were made after the snapshot was created. See
+        :meth:`_filter_paste_snapshot` for the exact rules.
+        """
+        new_text, new_cursor_position, new_marks = self._filter_paste_snapshot(
+            text, cursor_position, marks
+        )
+        self.set_document(
+            Document(new_text, new_cursor_position),
+            paste_marks=new_marks,
+        )
+
     def undo(self) -> None:
         # Pop from the undo-stack until we find a text that if different from
         # the current text. (The current logic of `save_to_undo_stack` will
         # cause that the top of the undo stack is usually the same as the
         # current text, so in that case we have to pop twice.)
         while self._undo_stack:
-            text, pos = self._undo_stack.pop()
+            text, pos, marks = self._undo_stack.pop()
 
             if text != self.text:
-                # Push current text to redo stack.
-                self._redo_stack.append((self.text, self.cursor_position))
+                # Push the current state to the redo stack, filtered through
+                # the review decisions so a rejected paste can never return
+                # through redo either.
+                redo_text, redo_pos, redo_marks = self._filter_paste_snapshot(
+                    self.text, self.cursor_position, list(self._paste_marks)
+                )
+                self._redo_stack.append((redo_text, redo_pos, redo_marks))
 
-                # Set new text/cursor_position.
-                self.document = Document(text, cursor_position=pos)
+                # Set new text/cursor_position/marks, honouring review
+                # decisions taken in the meantime.
+                self._restore_document_state(text, pos, marks)
                 break
 
     def redo(self) -> None:
@@ -1410,8 +1745,8 @@ class Buffer:
             self.save_to_undo_stack(clear_redo_stack=False)
 
             # Pop state from redo stack.
-            text, pos = self._redo_stack.pop()
-            self.document = Document(text, cursor_position=pos)
+            text, pos, marks = self._redo_stack.pop()
+            self._restore_document_state(text, pos, marks)
 
     def validate(self, set_cursor: bool = False) -> bool:
         """
@@ -1706,6 +2041,10 @@ class Buffer:
         """
         if self.read_only():
             raise EditReadOnlyBuffer()
+
+        # Opening an editor replaces the whole draft, which would bypass the
+        # paste review workflow.
+        self._ensure_no_pending_paste_chars()
 
         # Write current text to temporary file
         if self.tempfile:
@@ -2022,7 +2361,14 @@ class Buffer:
     def validate_and_handle(self) -> None:
         """
         Validate buffer and handle the accept action.
+
+        When the draft still contains pending paste review characters, the
+        accept action is not taken: no validator, no accept handler and no
+        history write happens, and a :class:`ValueError` is raised instead.
+        Clear the pending pastes through :meth:`review_paste` first.
         """
+        self._ensure_no_pending_paste_chars()
+
         valid = self.validate(set_cursor=True)
 
         # When the validation succeeded, accept the input.

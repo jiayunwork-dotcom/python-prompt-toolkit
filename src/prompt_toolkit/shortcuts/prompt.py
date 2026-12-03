@@ -100,6 +100,7 @@ from prompt_toolkit.layout.processors import (
     DynamicProcessor,
     HighlightIncrementalSearchProcessor,
     HighlightSelectionProcessor,
+    PasteReviewProcessor,
     PasswordProcessor,
     Processor,
     ReverseSearchProcessor,
@@ -382,6 +383,7 @@ class PromptSession(Generic[_T]):
         multiline: FilterOrBool = False,
         wrap_lines: FilterOrBool = True,
         is_password: FilterOrBool = False,
+        review_multiline_paste: FilterOrBool = False,
         vi_mode: bool = False,
         editing_mode: EditingMode = EditingMode.EMACS,
         complete_while_typing: FilterOrBool = True,
@@ -441,6 +443,7 @@ class PromptSession(Generic[_T]):
         self.completer = completer
         self.complete_in_thread = complete_in_thread
         self.is_password = is_password
+        self.review_multiline_paste = review_multiline_paste
         self.key_bindings = key_bindings
         self.bottom_toolbar = bottom_toolbar
         self.style = style
@@ -535,6 +538,7 @@ class PromptSession(Generic[_T]):
             history=self.history,
             auto_suggest=DynamicAutoSuggest(lambda: self.auto_suggest),
             accept_handler=accept,
+            review_multiline_paste=dyncond("review_multiline_paste"),
             tempfile_suffix=lambda: to_str(self.tempfile_suffix or ""),
             tempfile=lambda: to_str(self.tempfile or ""),
         )
@@ -571,6 +575,11 @@ class PromptSession(Generic[_T]):
                 AppendAutoSuggestion(), has_focus(default_buffer) & ~is_done
             ),
             ConditionalProcessor(PasswordProcessor(), dyncond("is_password")),
+            # Highlight pending paste characters (after password masking, so
+            # the masked characters still get the review style).
+            ConditionalProcessor(
+                PasteReviewProcessor(), dyncond("review_multiline_paste")
+            ),
             DisplayMultipleCursors(),
             # Users can insert processors here.
             DynamicProcessor(lambda: merge_processors(self.input_processors or [])),
@@ -818,7 +827,13 @@ class PromptSession(Generic[_T]):
                 DEFAULT_BUFFER
             )
 
-        @handle("enter", filter=do_accept & default_focused)
+        @Condition
+        def has_no_pending_paste() -> bool:
+            # While a bracketed paste is pending review, Enter stays in the
+            # current round instead of submitting the draft.
+            return not self.default_buffer._has_pending_paste_chars()
+
+        @handle("enter", filter=do_accept & default_focused & has_no_pending_paste)
         def _accept_input(event: E) -> None:
             "Accept input when enter has been pressed."
             self.default_buffer.validate_and_handle()
@@ -883,6 +898,7 @@ class PromptSession(Generic[_T]):
         completer: Completer | None = None,
         complete_in_thread: bool | None = None,
         is_password: bool | None = None,
+        review_multiline_paste: bool | None = None,
         key_bindings: KeyBindingsBase | None = None,
         bottom_toolbar: AnyFormattedText | None = None,
         style: BaseStyle | None = None,
@@ -979,6 +995,8 @@ class PromptSession(Generic[_T]):
             self.complete_in_thread = complete_in_thread
         if is_password is not None:
             self.is_password = is_password
+        if review_multiline_paste is not None:
+            self.review_multiline_paste = review_multiline_paste
         if key_bindings is not None:
             self.key_bindings = key_bindings
         if bottom_toolbar is not None:
@@ -1123,6 +1141,7 @@ class PromptSession(Generic[_T]):
         completer: Completer | None = None,
         complete_in_thread: bool | None = None,
         is_password: bool | None = None,
+        review_multiline_paste: bool | None = None,
         key_bindings: KeyBindingsBase | None = None,
         bottom_toolbar: AnyFormattedText | None = None,
         style: BaseStyle | None = None,
@@ -1176,6 +1195,8 @@ class PromptSession(Generic[_T]):
             self.complete_in_thread = complete_in_thread
         if is_password is not None:
             self.is_password = is_password
+        if review_multiline_paste is not None:
+            self.review_multiline_paste = review_multiline_paste
         if key_bindings is not None:
             self.key_bindings = key_bindings
         if bottom_toolbar is not None:
@@ -1399,6 +1420,7 @@ def prompt(
     completer: Completer | None = None,
     complete_in_thread: bool | None = None,
     is_password: bool | None = None,
+    review_multiline_paste: bool | None = None,
     key_bindings: KeyBindingsBase | None = None,
     bottom_toolbar: AnyFormattedText | None = None,
     style: BaseStyle | None = None,
@@ -1455,6 +1477,7 @@ def prompt(
         completer=completer,
         complete_in_thread=complete_in_thread,
         is_password=is_password,
+        review_multiline_paste=review_multiline_paste,
         key_bindings=key_bindings,
         bottom_toolbar=bottom_toolbar,
         style=style,

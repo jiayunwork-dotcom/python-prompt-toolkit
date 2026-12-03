@@ -176,7 +176,12 @@ def accept_line(event: E) -> None:
     """
     Accept the line regardless of where the cursor is.
     """
-    event.current_buffer.validate_and_handle()
+    buffer = event.current_buffer
+    if buffer._has_pending_paste_chars():
+        # A bracketed paste is still pending review. Stay in the current
+        # round: don't run the validator, accept handler or history writes.
+        return
+    buffer.validate_and_handle()
 
 
 @register("previous-history")
