@@ -1,6 +1,20 @@
 CHANGELOG
 =========
 
+Unreleased
+----------
+
+Fixes:
+- Fix terminal handoff between `run_in_terminal`, `in_terminal()` and
+  `Application.run_async()`: terminal borrows are now serialized by a FIFO
+  queue per application, and cancelling the Future returned by
+  `run_in_terminal(..., in_executor=True)` after the function started no longer
+  returns the terminal to the prompt while the executor thread is still
+  running. The prompt input callback stays detached until the function returns
+  or raises; requests cancelled while queued never execute; and application
+  exit/`run_async()` cancellation cancels queued operations while waiting for
+  the active borrow to finish.
+
 3.0.52: 2025-08-27
 ------------------
 

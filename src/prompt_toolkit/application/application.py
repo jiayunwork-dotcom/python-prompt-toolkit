@@ -87,7 +87,7 @@ from prompt_toolkit.styles import (
 from prompt_toolkit.utils import Event, in_main_thread
 
 from .current import get_app_session, set_app
-from .run_in_terminal import in_terminal, run_in_terminal
+from .run_in_terminal import _TerminalHandover, in_terminal, run_in_terminal
 
 __all__ = [
     "Application",
@@ -328,10 +328,12 @@ class Application(Generic[_AppResult]):
         #: The `InputProcessor` instance.
         self.key_processor = KeyProcessor(_CombinedRegistry(self))
 
-        # If `run_in_terminal` was called. This will point to a `Future` what will be
-        # set at the point when the previous run finishes.
+        # Terminal handoff coordinator for `run_in_terminal` /
+        # `in_terminal()`: serializes borrowing the terminal and keeps the
+        # prompt input detached until the active operation (including a
+        # cancelled executor thread) has fully finished.
         self._running_in_terminal = False
-        self._running_in_terminal_f: Future[None] | None = None
+        self._terminal_handover = _TerminalHandover(self)
 
         # Trigger initialize callback.
         self.reset()
@@ -420,6 +422,10 @@ class Application(Generic[_AppResult]):
         self.exit_style = ""
 
         self._background_tasks: set[Task[None]] = set()
+
+        # Reset the terminal handoff queue for this new run. (Any borrow from
+        # a previous run should already have been drained during shutdown.)
+        self._terminal_handover.reset()
 
         self.renderer.reset()
         self.key_processor.reset()
@@ -773,11 +779,15 @@ class Application(Generic[_AppResult]):
                         if self.output.responds_to_cpr:
                             await self.renderer.wait_for_cpr_responses()
 
-                        # Wait for the run-in-terminals to terminate.
-                        previous_run_in_terminal_f = self._running_in_terminal_f
-
-                        if previous_run_in_terminal_f:
-                            await previous_run_in_terminal_f
+                        # Cancel terminal borrows that are still waiting in
+                        # the queue, and wait for the borrow that currently
+                        # owns the terminal to finish. This includes a
+                        # `run_in_terminal(..., in_executor=True)` function
+                        # whose caller-facing future was cancelled: its
+                        # executor thread can't be stopped, so the prompt
+                        # input callback must stay detached until the thread
+                        # function returns or raises.
+                        await self._terminal_handover.aclose()
 
                         # Store unprocessed input as typeahead for next time.
                         store_typeahead(self.input, self.key_processor.empty_queue())

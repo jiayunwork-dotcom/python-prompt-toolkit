@@ -846,6 +846,73 @@ up. If the key bindings doesn't print anything, then it can be handled directly
 without nesting functions.
 
 
+Cancelling a terminal operation
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An application lends the terminal to at most one operation at a time. Both
+:func:`~prompt_toolkit.application.run_in_terminal` and
+:func:`~prompt_toolkit.application.in_terminal` go through the same FIFO
+queue: operations that are still waiting take over the terminal in the order
+in which they were requested, and the next operation only starts after the
+previous one has finished and the prompt has been restored.
+
+The object returned by :func:`~prompt_toolkit.application.run_in_terminal`
+is an `asyncio.Future` that resolves to the function's return value (or raises
+its exception). Cancelling this future has different effects depending on
+when it happens:
+
+- **Before the function has taken over the terminal** (it is still waiting in
+  the queue): the request is removed from the queue and the function is never
+  called. The operations before and after it in the queue still run normally.
+  The awaiting code ends with `asyncio.CancelledError`.
+
+- **After the function has started**, in particular with
+  ``in_executor=True`` (where the function runs in a worker thread that cannot
+  be force-stopped): cancelling the returned future makes the awaiting code
+  end with `asyncio.CancelledError` immediately, but the terminal is *not*
+  returned to the prompt yet. The application keeps the prompt's input
+  callback detached and keeps rendering suspended until the thread function
+  actually returns or raises. Only then does
+  :func:`~prompt_toolkit.application.run_in_terminal` restore the terminal
+  input mode, redraw the prompt and hand the terminal to the next queued
+  operation. This prevents key presses intended for the still-running
+  foreground operation from being read by the prompt.
+
+When using ``async with in_terminal():`` directly, cancellation is delivered
+inside the code block. The block is exited and the context manager's cleanup
+(restoring the input mode and redrawing the prompt) always runs to completion
+before the next queued block takes over.
+
+When the application receives an exit request (``Application.exit()``) or
+``Application.run_async()`` itself is cancelled, every operation that is still
+waiting in the queue ends with `asyncio.CancelledError` and its function or
+block never executes. An operation that has already taken over the terminal is
+allowed to finish; ``run_async()`` waits for it (and for its cleanup) before
+returning, and the prompt input callback is not re-attached in the meantime.
+When no application is running, :func:`~prompt_toolkit.application.run_in_terminal`
+and :func:`~prompt_toolkit.application.in_terminal` behave as they do outside
+of a prompt: the function is executed directly and the context manager simply
+runs its body.
+
+The following example cancels a long-running operation after it has started.
+The caller receives `asyncio.CancelledError` right away, while the terminal
+remains lent to the worker thread until ``do_work`` returns::
+
+    import asyncio
+    from prompt_toolkit.application import run_in_terminal
+
+    async def run_long_operation():
+        future = run_in_terminal(do_work, in_executor=True)
+        await asyncio.sleep(0.1)  # Let `do_work` start in the executor.
+        future.cancel()
+        try:
+            await future
+        except asyncio.CancelledError:
+            # The caller is done waiting, but the terminal is only given
+            # back to the prompt once `do_work` has actually finished.
+            pass
+
+
 Enable key bindings according to a condition
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
